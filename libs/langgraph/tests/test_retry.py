@@ -375,6 +375,125 @@ def test_graph_with_jitter_retry_policy():
     mock_sleep.assert_called_with(0.01 + 0.05)  # Sleep should include jitter
 
 
+def test_jitter_sleep_does_not_exceed_max_interval():
+    """Regression test for #7850 (sync path).
+
+    The backoff interval is capped at `max_interval`, but the jitter term used
+    to be added *after* that cap, so a jittered retry could sleep for up to
+    `max_interval + 1.0` -- silently breaching the documented ceiling. When
+    `initial_interval == max_interval` the capped interval sits exactly at the
+    ceiling, so any added jitter would push the sleep over it.
+    """
+
+    class State(TypedDict):
+        foo: str
+
+    attempt_count = 0
+
+    def failing_node(state):
+        nonlocal attempt_count
+        attempt_count += 1
+        if attempt_count < 2:  # Fail the first attempt, then succeed.
+            raise ValueError("Intentional failure")
+        return {"foo": "success"}
+
+    max_interval = 60.0
+    retry_policy = RetryPolicy(
+        max_attempts=3,
+        initial_interval=max_interval,
+        max_interval=max_interval,
+        backoff_factor=2.0,
+        jitter=True,
+        retry_on=ValueError,
+    )
+
+    graph = (
+        StateGraph(State)
+        .add_node("failing_node", failing_node, retry_policy=retry_policy)
+        .add_edge(START, "failing_node")
+        .compile()
+    )
+
+    # Worst-case jitter draw, close to the 1.0 upper bound.
+    with (
+        patch("random.uniform", return_value=0.9),
+        patch("time.sleep") as mock_sleep,
+    ):
+        result = graph.invoke({"foo": ""})
+
+    assert attempt_count == 2
+    assert result["foo"] == "success"
+
+    sleeps = [call_args[0][0] for call_args in mock_sleep.call_args_list]
+    retry_sleeps = [s for s in sleeps if s > 0]
+    assert retry_sleeps, "expected at least one backoff sleep"
+    assert all(s <= max_interval for s in retry_sleeps), (
+        f"a jittered sleep exceeded max_interval={max_interval}: {retry_sleeps}"
+    )
+
+
+@pytest.mark.anyio
+async def test_arun_jitter_sleep_does_not_exceed_max_interval():
+    """Regression test for #7850 (async path).
+
+    Mirrors `test_jitter_sleep_does_not_exceed_max_interval` for the
+    `arun_with_retry` code path, which uses `asyncio.sleep`.
+    """
+
+    class State(TypedDict):
+        foo: str
+
+    attempt_count = 0
+
+    def failing_node(state):
+        nonlocal attempt_count
+        attempt_count += 1
+        if attempt_count < 2:  # Fail the first attempt, then succeed.
+            raise ValueError("Intentional failure")
+        return {"foo": "success"}
+
+    max_interval = 60.0
+    retry_policy = RetryPolicy(
+        max_attempts=3,
+        initial_interval=max_interval,
+        max_interval=max_interval,
+        backoff_factor=2.0,
+        jitter=True,
+        retry_on=ValueError,
+    )
+
+    graph = (
+        StateGraph(State)
+        .add_node("failing_node", failing_node, retry_policy=retry_policy)
+        .add_edge(START, "failing_node")
+        .compile()
+    )
+
+    # Spy on asyncio.sleep: record the requested delay, then collapse the real
+    # wait to an instant so the test stays fast without breaking scheduling.
+    recorded: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def spy_sleep(delay, *args, **kwargs):
+        recorded.append(delay)
+        return await real_sleep(0, *args, **kwargs)
+
+    with (
+        patch("random.uniform", return_value=0.9),
+        patch("asyncio.sleep", spy_sleep),
+    ):
+        result = await graph.ainvoke({"foo": ""})
+
+    assert attempt_count == 2
+    assert result["foo"] == "success"
+
+    retry_sleeps = [s for s in recorded if s > 0]
+    assert retry_sleeps, "expected at least one backoff sleep"
+    assert all(s <= max_interval for s in retry_sleeps), (
+        f"a jittered sleep exceeded max_interval={max_interval}: {retry_sleeps}"
+    )
+
+
 def test_graph_with_multiple_retry_policies():
     """Test a graph with multiple retry policies for a node."""
 
